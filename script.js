@@ -3,7 +3,7 @@
 // digits only. Example India: "919876543210" (no +, spaces, or hyphens).
 
 const WHATSAPP_NUMBER = "918160621151"; // Optional WhatsApp fallback
-const GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwxBg6VyPjMBR74CbAf6bzTXO5UeGw8Y3fTqxZp0KXbg31cblqI_voJrcGQs7K9ilJ7tQ/exec" 
+const GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwQIQcziuRNbUFrNNY__abWKL2U0ZAyl09eaEvf_huCpyERVrio-XfObx9MdX28gM6G/exec" 
 //"https://script.google.com/macros/s/AKfycbyIyoGbUmWSd3I164G45QWCnyz4FQcQiYgH5LMTnVYMg5DoH9dMh-6EljOoo4WqLmXSPw/exec";
 const CURRENCY = "INR";
 
@@ -29,6 +29,85 @@ function isImageAvailable(src) {
 }
 
 const PINCODE_DATA = window.KAILU_PINCODE_DATA || Object.create(null);
+
+// Customer autofill is intentionally browser-local. These delivery details are
+// stored only in this browser's localStorage and are never fetched from an API.
+const KAILU_CUSTOMER_DETAILS_STORAGE_KEY = "kailuCustomerDetailsLocalV1";
+const KAILU_CUSTOMER_DETAIL_FIELD_IDS = [
+  "customerName",
+  "mobileNumber",
+  "houseBuilding",
+  "landmark",
+  "roadArea",
+  "pincode",
+  "city",
+  "state"
+];
+
+function saveKailuCustomerDetailsLocally() {
+  try {
+    const details = {};
+    let hasAnyValue = false;
+    KAILU_CUSTOMER_DETAIL_FIELD_IDS.forEach(id => {
+      const field = document.getElementById(id);
+      if (!field) return;
+      const value = String(field.value ?? "");
+      details[id] = value;
+      if (value.trim()) hasAnyValue = true;
+    });
+
+    if (!hasAnyValue) {
+      window.localStorage.removeItem(KAILU_CUSTOMER_DETAILS_STORAGE_KEY);
+      return true;
+    }
+
+    window.localStorage.setItem(KAILU_CUSTOMER_DETAILS_STORAGE_KEY, JSON.stringify({
+      version: 1,
+      details
+    }));
+    return true;
+  } catch (error) {
+    // Storage may be disabled or full; checkout must continue to work normally.
+    console.warn("KAILU: Could not save customer details in this browser.", error);
+    return false;
+  }
+}
+
+function restoreKailuCustomerDetailsLocally() {
+  try {
+    const raw = window.localStorage.getItem(KAILU_CUSTOMER_DETAILS_STORAGE_KEY);
+    if (!raw) return false;
+
+    const saved = JSON.parse(raw);
+    if (!saved || saved.version !== 1 || !saved.details || typeof saved.details !== "object") {
+      return false;
+    }
+
+    let restoredAnyValue = false;
+    KAILU_CUSTOMER_DETAIL_FIELD_IDS.forEach(id => {
+      const field = document.getElementById(id);
+      const value = saved.details[id];
+      if (!field || typeof value !== "string") return;
+      field.value = value;
+      if (value.trim()) restoredAnyValue = true;
+      field.classList.remove("field-invalid");
+    });
+
+    // Recheck the saved PIN against the serviceability data bundled with this
+    // website. This lookup is local and does not request customer information online.
+    const savedPincode = document.getElementById("pincode");
+    if (savedPincode && /^[0-9]{6}$/.test(savedPincode.value.trim())) {
+      validatePincode();
+      saveKailuCustomerDetailsLocally();
+    }
+
+    return restoredAnyValue;
+  } catch (error) {
+    // A blocked/corrupt local profile is ignored; no remote lookup is attempted.
+    console.warn("KAILU: Could not restore customer details from this browser.", error);
+    return false;
+  }
+}
 
 function setPincodeFeedback(message, status = "info") {
   const feedback = $("#pincodeFeedback");
@@ -72,7 +151,7 @@ function validatePincode(options = {}) {
     if (pin.length > 0) {
       setPincodeFeedback(`Enter ${Math.max(0, 6 - pin.length)} more digit${6 - pin.length === 1 ? "" : "s"} to look up City and State.`, "info");
     } else {
-      setPincodeFeedback("Enter a 6-digit PIN code to fill City and State automatically.", "info");
+      setPincodeFeedback("", "info");
     }
     return { valid: false, message: "Enter a valid 6-digit PIN code." };
   }
@@ -252,6 +331,188 @@ function normalizeProduct(record, index) {
 }
 
 const products = rawCatalogProducts.map(normalizeProduct).filter(product => product.image || product.variants.length);
+
+// Homepage hero carousel: uses the same live catalog data as the Shop Catalogs
+// section, so every catalog/color entry can be featured without duplicate data.
+function initHeroCatalogSlider() {
+  const slider = document.getElementById("heroCatalogSlider");
+  const stage = document.getElementById("heroCarouselStage");
+  const previousButton = document.getElementById("heroCarouselPrev");
+  const nextButton = document.getElementById("heroCarouselNext");
+  if (!slider || !stage || !previousButton || !nextButton || !products.length) return;
+
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  const animationDuration = 700;
+  let activeIndex = 0;
+  let autoTimer = null;
+  let isPaused = false;
+  let isAnimating = false;
+  let touchStartX = null;
+
+  const wrapIndex = index => (index + products.length) % products.length;
+  const visibleOffsets = [-2, -1, 0, 1, 2];
+
+  function updateStageLabel() {
+    stage.setAttribute("aria-label", `Featured catalog: ${products[activeIndex].name}`);
+  }
+
+  function setCardPosition(card, offset) {
+    const product = products[Number(card.dataset.productIndex)];
+    card.dataset.position = String(offset);
+    card.classList.toggle("is-active", offset === 0);
+    card.setAttribute("aria-current", offset === 0 ? "true" : "false");
+    card.setAttribute("aria-label", offset === 0
+      ? `Open details for ${product.name}`
+      : `Move ${product.name} to the center of the catalog slider`);
+    card.tabIndex = Math.abs(offset) <= 2 ? 0 : -1;
+  }
+
+  function createCard(productIndex, offset) {
+    const product = products[productIndex];
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "hero-carousel-card";
+    card.dataset.productIndex = String(productIndex);
+    card.dataset.position = String(offset);
+
+    const photo = document.createElement("img");
+    photo.src = product.image || PHOTO_FALLBACK;
+    photo.alt = product.name;
+    photo.loading = offset === 0 ? "eager" : "lazy";
+    photo.decoding = "async";
+    photo.draggable = false;
+    photo.addEventListener("error", () => {
+      if (photo.src !== PHOTO_FALLBACK) photo.src = PHOTO_FALLBACK;
+    }, { once: true });
+
+    const caption = document.createElement("span");
+    caption.className = "hero-carousel-caption";
+    const title = document.createElement("strong");
+    title.textContent = product.shortName || product.name;
+    const category = document.createElement("small");
+    category.textContent = `${product.category || "ETHNIC WEAR"} · ${product.displayColor || "COLLECTION"}`;
+    caption.append(category, title);
+    card.append(photo, caption);
+    setCardPosition(card, offset);
+    return card;
+  }
+
+  function renderInitialSlides() {
+    stage.replaceChildren(...visibleOffsets.map(offset =>
+      createCard(wrapIndex(activeIndex + offset), offset)
+    ));
+    updateStageLabel();
+  }
+
+  function moveBy(step, fromUser = false) {
+    if (products.length < 2 || isAnimating || !step) return;
+    const direction = step < 0 ? -1 : 1;
+    const cards = [...stage.querySelectorAll(".hero-carousel-card")];
+    const cardAt = offset => cards.find(card => Number(card.dataset.position) === offset);
+    const outgoing = cardAt(direction > 0 ? -2 : 2);
+    if (!outgoing || !visibleOffsets.every(offset => cardAt(offset))) return;
+
+    isAnimating = true;
+    activeIndex = wrapIndex(activeIndex + direction);
+
+    // Keep all five visible card elements in the DOM and animate them one slot.
+    // The sixth card starts just outside the stage and slides into the far side.
+    const incomingProductIndex = wrapIndex(activeIndex + direction * 2);
+    const incoming = createCard(incomingProductIndex, direction * 3);
+    stage.appendChild(incoming);
+    stage.offsetWidth; // Commit the off-stage starting position before moving.
+
+    window.requestAnimationFrame(() => {
+      cards.forEach(card => {
+        const oldOffset = Number(card.dataset.position);
+        setCardPosition(card, oldOffset - direction);
+      });
+      setCardPosition(incoming, direction * 2);
+      updateStageLabel();
+
+      window.setTimeout(() => {
+        outgoing.remove();
+        isAnimating = false;
+      }, animationDuration);
+    });
+
+    if (fromUser) startAutoPlay();
+  }
+
+  // A click on either outer preview advances twice so that the chosen photo
+  // itself reaches the featured center position, just like the inner previews.
+  function moveCardToCenter(offset) {
+    if (!offset) return;
+    const direction = offset < 0 ? -1 : 1;
+    const steps = Math.min(Math.abs(offset), 2);
+    let completed = 0;
+    const advance = () => {
+      if (completed >= steps) return;
+      if (isAnimating) {
+        window.setTimeout(advance, animationDuration + 40);
+        return;
+      }
+      moveBy(direction, true);
+      completed += 1;
+      if (completed < steps) window.setTimeout(advance, animationDuration + 40);
+    };
+    advance();
+  }
+
+  function stopAutoPlay() {
+    if (autoTimer !== null) {
+      window.clearInterval(autoTimer);
+      autoTimer = null;
+    }
+  }
+
+  function startAutoPlay() {
+    stopAutoPlay();
+    if (reducedMotion || products.length < 2) return;
+    autoTimer = window.setInterval(() => {
+      if (!isPaused && !document.hidden) moveBy(1);
+    }, 2600);
+  }
+
+  previousButton.addEventListener("click", () => moveBy(-1, true));
+  nextButton.addEventListener("click", () => moveBy(1, true));
+
+  stage.addEventListener("click", event => {
+    const card = event.target.closest(".hero-carousel-card");
+    if (!card) return;
+    const offset = Number(card.dataset.position);
+    if (offset === 0) {
+      openCatalogDetails(products[activeIndex].id);
+      return;
+    }
+    if (Math.abs(offset) <= 2) moveCardToCenter(offset);
+  });
+
+  slider.addEventListener("mouseenter", () => { isPaused = true; });
+  slider.addEventListener("mouseleave", () => { isPaused = false; });
+  slider.addEventListener("focusin", () => { isPaused = true; });
+  slider.addEventListener("focusout", event => {
+    if (!slider.contains(event.relatedTarget)) isPaused = false;
+  });
+  slider.addEventListener("touchstart", event => {
+    touchStartX = event.changedTouches?.[0]?.clientX ?? null;
+  }, { passive: true });
+  slider.addEventListener("touchend", event => {
+    if (touchStartX === null) return;
+    const endX = event.changedTouches?.[0]?.clientX ?? touchStartX;
+    const distance = endX - touchStartX;
+    touchStartX = null;
+    if (Math.abs(distance) > 45) moveBy(distance > 0 ? -1 : 1, true);
+  }, { passive: true });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopAutoPlay();
+    else startAutoPlay();
+  });
+
+  renderInitialSlides();
+  startAutoPlay();
+}
+initHeroCatalogSlider();
 
 // Wishlisted catalog IDs are stored locally on this device/browser.
 const WISHLIST_STORAGE_KEY = "kailuCreationWishlistV1";
@@ -503,7 +764,7 @@ function renderProducts() {
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8l1.1 1.1L12 21l7.8-7.5 1.1-1.1a5.5 5.5 0 0 0-.1-7.8Z"/></svg>
           </button>
         </div>
-        <img class="catalog-photo" src="${product.image}" alt="${escapeHtml(product.name)}" role="button" tabindex="0" aria-label="Open full-size photo: ${escapeHtml(product.name)}" draggable="false">
+        <img class="catalog-photo" src="${product.image}" alt="${escapeHtml(product.name)}" role="button" tabindex="0" aria-label="Open catalog details: ${escapeHtml(product.name)}" draggable="false">
         <video class="catalog-video" data-main-video="${product.id}" controls muted preload="metadata" playsinline aria-label="${escapeHtml(product.name)} product video" hidden></video>
         <button class="gallery-next" type="button" aria-label="Next photo or video" data-gallery-next="${product.id}" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 4 8 8-8 8"/></svg></button>
       </div>
@@ -1339,6 +1600,10 @@ async function sendWhatsAppOrder() {
     showToast("Please enter a valid email address or leave it blank.");
     return;
   }
+  // Keep the latest valid checkout details on this device before order submission.
+  // The existing order submission flow below remains unchanged.
+  saveKailuCustomerDetailsLocally();
+
   if (!GOOGLE_SCRIPT_URL.startsWith("https://script.google.com/macros/s/") ||
       GOOGLE_SCRIPT_URL.includes("PASTE_YOUR_GOOGLE_APPS_SCRIPT_WEB_APP_URL_HERE")) {
     showToast("Order system not connected. Add your Apps Script Web App URL in script.js.");
@@ -1363,6 +1628,8 @@ async function sendWhatsAppOrder() {
   });
   const total = orderItems.reduce((sum, item) => sum + item.lineTotal, 0);
   const orderId = getOrCreatePendingOrderId();
+  // Preserve the customer's order submission time for the success summary.
+  const orderPlacedAt = new Date();
   const payload = new URLSearchParams({
     store: "KAILU CREATION™",
     customerName: name,
@@ -1418,7 +1685,11 @@ async function sendWhatsAppOrder() {
     }
     // The Apps Script has confirmed this exact Order ID. Show the success dialog
     // immediately, before analytics or optional cart/navigation work can fail.
-    const successShown = showKailuOrderSuccess(savedOrderId);
+    const successShown = showKailuOrderSuccess(savedOrderId, {
+      orderTime: orderPlacedAt,
+      customerName: name,
+      mobileNumber
+    });
     if (!successShown) {
       const successModal = $("#orderSuccessModal");
       if (!successModal) {
@@ -1516,19 +1787,311 @@ function hideKailuOrderSuccess() {
   document.body.classList.remove("success-modal-open");
 }
 
-function showKailuOrderSuccess(orderId) {
+
+// Build a clean PNG version of the confirmed success popup. This uses Canvas
+// instead of an external screenshot library, so it also works when the site
+// is offline and does not capture the dimmed page or any browser annotations.
+let lastKailuReceiptImage = null;
+const kailuReceiptAutoDownloadAttempts = new Set();
+
+function createKailuReceiptImageDataUrl(details) {
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas is not available.");
+
+  const W = 960;
+  const cardX = 48;
+  const cardW = 864;
+  const centerX = W / 2;
+
+  const roundRect = (x, y, w, h, r, fill, stroke) => {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+    if (fill) {
+      ctx.fillStyle = fill;
+      ctx.fill();
+    }
+    if (stroke) {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  };
+
+  const wrapText = (text, maxWidth, font) => {
+    ctx.font = font;
+    const words = String(text || "—").split(/\s+/);
+    const lines = [];
+    let line = "";
+    words.forEach(word => {
+      const candidate = line ? `${line} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth || !line) {
+        line = candidate;
+      } else {
+        lines.push(line);
+        line = word;
+      }
+    });
+    if (line) lines.push(line);
+    return lines.length ? lines : ["—"];
+  };
+
+  const titleFont = "bold 50px Georgia, 'Times New Roman', serif";
+  const introFont = "24px Arial, sans-serif";
+  const subtitleFont = "22px Arial, sans-serif";
+  const valueFont = "bold 22px Arial, sans-serif";
+  const labelFont = "600 20px Arial, sans-serif";
+
+  const rows = [
+    ["Order Time", details.orderTime],
+    ["Order ID", details.orderId],
+    ["Full Name", details.customerName],
+    ["Mobile Number", details.mobileNumber]
+  ].map(([label, value]) => ({
+    label,
+    value: String(value || "—"),
+    lines: wrapText(value || "—", 470, valueFont)
+  }));
+
+  const subtitleLines = wrapText(
+    "Your order request has been submitted successfully. Our team will contact you soon.",
+    740,
+    subtitleFont
+  );
+
+  const summaryY = 500 + Math.max(0, subtitleLines.length - 1) * 30;
+  const summaryX = 98;
+  const summaryW = 764;
+  const summaryPadX = 28;
+  let rowY = summaryY + 72;
+  rows.forEach(row => {
+    row.height = Math.max(60, row.lines.length * 29 + 24);
+    row.top = rowY;
+    rowY += row.height;
+  });
+  const summaryH = rowY - summaryY + 8;
+  const buttonY = summaryY + summaryH + 34;
+  const cardBottom = buttonY + 66 + 42;
+  const H = cardBottom + 42;
+  canvas.width = W;
+  canvas.height = H;
+
+  // Soft green page background and white receipt card.
+  ctx.fillStyle = "#edf4ef";
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.shadowColor = "rgba(18, 48, 36, 0.16)";
+  ctx.shadowBlur = 34;
+  ctx.shadowOffsetY = 12;
+  roundRect(cardX, 34, cardW, H - 68, 28, "#ffffff");
+  ctx.restore();
+
+  // Brand wordmark at the top.
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#9a875d";
+  ctx.font = "bold 16px Arial, sans-serif";
+  ctx.fillText("K A I L U   C R E A T I O N", centerX, 104);
+
+  // Green success icon.
+  const iconY = 198;
+  const gradient = ctx.createLinearGradient(centerX - 54, iconY - 54, centerX + 54, iconY + 54);
+  gradient.addColorStop(0, "#a6df20");
+  gradient.addColorStop(1, "#16a34a");
+  ctx.beginPath();
+  ctx.arc(centerX, iconY, 52, 0, Math.PI * 2);
+  ctx.fillStyle = gradient;
+  ctx.fill();
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 10;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.moveTo(centerX - 23, iconY + 1);
+  ctx.lineTo(centerX - 7, iconY + 18);
+  ctx.lineTo(centerX + 27, iconY - 23);
+  ctx.stroke();
+
+  // Popup heading and confirmation message.
+  ctx.fillStyle = "#162f26";
+  ctx.font = titleFont;
+  ctx.textAlign = "center";
+  ctx.fillText("Order Request", centerX, 314);
+  ctx.fillText("Submitted!", centerX, 371);
+
+  ctx.fillStyle = "#5d6a63";
+  ctx.font = introFont;
+  ctx.fillText("Thank you for shopping with KAILU CREATION™.", centerX, 427);
+
+  ctx.font = subtitleFont;
+  subtitleLines.forEach((line, index) => {
+    ctx.fillText(line, centerX, 468 + index * 30);
+  });
+
+  // Order summary panel and its four dynamic rows.
+  roundRect(summaryX, summaryY, summaryW, summaryH, 18, "#f4f9f5", "#e1ece4");
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#718078";
+  ctx.font = "bold 15px Arial, sans-serif";
+  ctx.fillText("O R D E R   S U M M A R Y", summaryX + summaryPadX, summaryY + 42);
+
+  rows.forEach((row, index) => {
+    if (index > 0) {
+      ctx.strokeStyle = "#e1ebe4";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(summaryX + 22, row.top);
+      ctx.lineTo(summaryX + summaryW - 22, row.top);
+      ctx.stroke();
+    }
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#6b7971";
+    ctx.font = labelFont;
+    ctx.fillText(row.label, summaryX + summaryPadX, row.top + 37);
+
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#173e30";
+    ctx.font = valueFont;
+    row.lines.forEach((line, lineIndex) => {
+      ctx.fillText(line, summaryX + summaryW - summaryPadX, row.top + 34 + lineIndex * 29);
+    });
+  });
+
+  // Include the same call-to-action visible in the live popup.
+  const buttonGradient = ctx.createLinearGradient(summaryX, buttonY, summaryX + summaryW, buttonY + 60);
+  buttonGradient.addColorStop(0, "#a6df20");
+  buttonGradient.addColorStop(1, "#16a34a");
+  roundRect(summaryX, buttonY, summaryW, 62, 12, buttonGradient);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 23px Arial, sans-serif";
+  ctx.fillText("Continue Shopping", centerX, buttonY + 40);
+
+  return canvas.toDataURL("image/png");
+}
+
+function saveKailuReceiptImage() {
+  if (!lastKailuReceiptImage || !lastKailuReceiptImage.dataUrl) return false;
+
+  const receipt = lastKailuReceiptImage;
+  const dataUrlParts = receipt.dataUrl.split(",");
+  const mimeMatch = dataUrlParts[0].match(/:(.*?);/);
+  const mime = mimeMatch ? mimeMatch[1] : "image/png";
+  const binary = atob(dataUrlParts[1]);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  const blob = new Blob([bytes], { type: mime });
+
+  // Always download the PNG directly. Do not call navigator.share() here:
+  // that opens the operating-system Share sheet instead of saving the receipt.
+  // This function is also called by the visible button, preserving the user's
+  // tap gesture required by browsers that restrict programmatic downloads.
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = receipt.fileName;
+  link.rel = "noopener";
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+  return true;
+}
+
+function autoDownloadKailuReceipt(orderId) {
+  const key = String(orderId || "").trim();
+  if (!key || kailuReceiptAutoDownloadAttempts.has(key)) return;
+  kailuReceiptAutoDownloadAttempts.add(key);
+
+  // A short delay lets the success dialog paint before the browser starts the
+  // PNG download. The visible Download Receipt Image button remains as fallback
+  // for browsers that block downloads not initiated by a direct tap.
+  window.setTimeout(() => {
+    try {
+      if (lastKailuReceiptImage && lastKailuReceiptImage.orderId === key) {
+        saveKailuReceiptImage();
+      }
+    } catch (downloadError) {
+      console.warn("KAILU: Automatic receipt image download could not be started.", downloadError);
+    }
+  }, 450);
+}
+
+function showKailuOrderSuccess(orderId, orderDetails = {}) {
   const confirmedOrderId = String(orderId || "").trim();
   const successModal = $("#orderSuccessModal");
   if (!confirmedOrderId || !successModal || !successModal.hidden || hasShownKailuOrderSuccess(confirmedOrderId)) {
     return false;
   }
 
-  // Make the success state visible first. Navigation history and focus are
-  // enhancements only and must not be able to prevent the confirmation.
+  // Fill the receipt details only after the server has verified this Order ID.
+  const orderTime = orderDetails.orderTime instanceof Date
+    ? orderDetails.orderTime
+    : new Date(orderDetails.orderTime || Date.now());
+  let formattedOrderTime = "—";
+  if (!Number.isNaN(orderTime.getTime())) {
+    try {
+      formattedOrderTime = `${new Intl.DateTimeFormat("en-IN", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+        timeZone: "Asia/Kolkata"
+      }).format(orderTime)} IST`;
+    } catch (formatError) {
+      formattedOrderTime = orderTime.toLocaleString("en-IN");
+    }
+  }
+  const setSuccessDetail = (id, value) => {
+    const element = $("#" + id);
+    if (element) element.textContent = String(value || "—");
+  };
+  const cleanMobile = String(orderDetails.mobileNumber || "").replace(/\D/g, "");
+  const formattedMobile = cleanMobile.length === 10
+    ? `+91 ${cleanMobile.slice(0, 5)} ${cleanMobile.slice(5)}`
+    : cleanMobile;
+  const cleanCustomerName = String(orderDetails.customerName || "").trim();
+  setSuccessDetail("successOrderTime", formattedOrderTime);
+  setSuccessDetail("successOrderId", confirmedOrderId);
+  setSuccessDetail("successCustomerName", cleanCustomerName);
+  setSuccessDetail("successMobileNumber", formattedMobile);
+
+  // Prepare a downloadable PNG from the same server-confirmed order details.
+  // Failure to build or download the image must never affect order success.
+  try {
+    const safeOrderId = confirmedOrderId.replace(/[^a-z0-9_-]+/gi, "-").slice(0, 60) || "order";
+    lastKailuReceiptImage = {
+      orderId: confirmedOrderId,
+      fileName: `KAILU-CREATION-Receipt-${safeOrderId}.png`,
+      dataUrl: createKailuReceiptImageDataUrl({
+        orderTime: formattedOrderTime,
+        orderId: confirmedOrderId,
+        customerName: cleanCustomerName,
+        mobileNumber: formattedMobile
+      })
+    };
+  } catch (receiptError) {
+    lastKailuReceiptImage = null;
+    console.warn("KAILU: Order was saved, but the receipt image could not be prepared.", receiptError);
+  }
+
+  // Make the success state visible only after the verified details are ready.
+  // Navigation history and focus are enhancements only and must not prevent it.
   successModal.dataset.orderId = confirmedOrderId;
   successModal.hidden = false;
   document.body.classList.add("success-modal-open");
   markKailuOrderSuccessShown(confirmedOrderId);
+
+  if (lastKailuReceiptImage && lastKailuReceiptImage.orderId === confirmedOrderId) {
+    autoDownloadKailuReceipt(confirmedOrderId);
+  }
 
   try {
     const successBackDelta = getKailuHistoryState().catalogId !== undefined ? 3 : 2;
@@ -1567,6 +2130,17 @@ function returnToCatalogList() {
 }
 if (continueShoppingSuccess) {
   continueShoppingSuccess.addEventListener("click", returnToCatalogList);
+}
+const downloadSuccessReceipt = $("#downloadSuccessReceipt");
+if (downloadSuccessReceipt) {
+  downloadSuccessReceipt.addEventListener("click", () => {
+    try {
+      saveKailuReceiptImage();
+    } catch (receiptDownloadError) {
+      console.warn("KAILU: Receipt download could not be started.", receiptDownloadError);
+      showToast("Receipt image could not be downloaded. Please try again.");
+    }
+  });
 }
 document.addEventListener("keydown", event => {
   const successModal = $("#orderSuccessModal");
@@ -2367,9 +2941,19 @@ function moveLightboxPhoto(delta) {
   showLightboxItem(lightboxIndex + delta);
 }
 
-// Mobile tap fallback: open the full-screen viewer from a deliberate touch
-// without mistaking a swipe/scroll gesture for a photo tap. The following
-// synthetic click is ignored so one tap cannot open the viewer twice.
+// A catalog-card photo opens the product details popup. The full-screen
+// photo viewer remains available only after clicking the large image inside
+// that details popup (see openDetailPhotoLightbox above).
+function openCatalogDetailsFromPhoto(photo) {
+  const card = photo && photo.closest(".product-card");
+  const viewButton = card && card.querySelector("[data-view-catalog]");
+  if (!viewButton) return;
+  openCatalogDetails(Number(viewButton.dataset.viewCatalog));
+}
+
+// Mobile tap fallback: open details on a deliberate touch without mistaking
+// a swipe/scroll gesture for a photo tap. Ignore the synthetic click that
+// mobile browsers dispatch immediately after pointerup.
 let photoTouchStart = null;
 let lastTouchPhotoOpenedAt = 0;
 productGrid.addEventListener("pointerdown", event => {
@@ -2391,17 +2975,17 @@ productGrid.addEventListener("pointerup", event => {
   const moved = Math.hypot(event.clientX - start.x, event.clientY - start.y);
   if (!photo || photo !== start.photo || photo.hidden || moved > 12) return;
   lastTouchPhotoOpenedAt = Date.now();
-  openPhotoLightbox(photo.closest(".product-card"), photo.currentSrc || photo.src);
+  openCatalogDetailsFromPhoto(photo);
 }, { passive: true });
 
 productGrid.addEventListener("click", event => {
   const target = event.target instanceof Element ? event.target : event.target?.parentElement;
   const clickedPhoto = target && target.closest(".catalog-photo");
   if (clickedPhoto && !clickedPhoto.hidden) {
-    // Touch browsers often dispatch click just after pointerup; avoid duplicate
-    // history entries/reopening after the pointer handler already opened it.
+    // Touch browsers dispatch a synthetic click after pointerup; avoid opening
+    // a second history entry for the same deliberate tap.
     if (Date.now() - lastTouchPhotoOpenedAt < 900) return;
-    openPhotoLightbox(clickedPhoto.closest(".product-card"), clickedPhoto.currentSrc || clickedPhoto.src);
+    openCatalogDetailsFromPhoto(clickedPhoto);
     return;
   }
   const photoButton = event.target.closest("[data-gallery-photo]");
@@ -2470,7 +3054,7 @@ productGrid.addEventListener("keydown", event => {
   const photo = target && target.closest(".catalog-photo");
   if (!photo || photo.hidden) return;
   event.preventDefault();
-  openPhotoLightbox(photo.closest(".product-card"), photo.currentSrc || photo.src);
+  openCatalogDetailsFromPhoto(photo);
 });
 
 productGrid.addEventListener("click", event => {
@@ -2590,6 +3174,37 @@ document.querySelectorAll(".customer-input").forEach(field => {
   field.addEventListener("input", () => field.classList.remove("field-invalid"));
 });
 
+// Save after the PIN-code field's own input handler has finished its local
+// validation and City/State autofill. No network request is used for this profile.
+document.addEventListener("input", event => {
+  if (event.target && event.target.matches && event.target.matches(".customer-input")) {
+    saveKailuCustomerDetailsLocally();
+  }
+});
+document.addEventListener("change", event => {
+  if (event.target && event.target.matches && event.target.matches(".customer-input")) {
+    saveKailuCustomerDetailsLocally();
+  }
+});
+
+// Some browsers apply a saved profile when a field is blurred. Save again at
+// focus-out so native browser Autofill is copied into KAILU's local profile too.
+document.addEventListener("focusout", event => {
+  if (event.target && event.target.matches && event.target.matches(".customer-input")) {
+    saveKailuCustomerDetailsLocally();
+  }
+});
+
+// Keep this form client-side only. It is used for browser-native Autofill and
+// never posts the profile to a server when the Enter key is pressed.
+const customerDetailsForm = $("#customerDetailsForm");
+if (customerDetailsForm) {
+  customerDetailsForm.addEventListener("submit", event => {
+    event.preventDefault();
+    saveKailuCustomerDetailsLocally();
+  });
+}
+
 const pincodeInput = $("#pincode");
 if (pincodeInput) {
   pincodeInput.addEventListener("input", () => {
@@ -2606,7 +3221,7 @@ if (pincodeInput) {
       const remaining = 6 - pincodeInput.value.length;
       setPincodeFeedback(`Enter ${remaining} more digit${remaining === 1 ? "" : "s"} to look up City and State.`, "info");
     } else {
-      setPincodeFeedback("Enter a 6-digit PIN code to fill City and State automatically.", "info");
+      setPincodeFeedback("", "info");
     }
   });
   pincodeInput.addEventListener("blur", () => {
@@ -2635,6 +3250,9 @@ if (continueToDetails) {
       }
       return;
     }
+    // Restore only from this browser's localStorage. If no local profile exists,
+    // the fields remain empty and the customer can enter their details normally.
+    restoreKailuCustomerDetailsLocally();
     $("#deliveryFields").hidden = false;
     scrollCartContentTo($("#deliveryFields"), { behavior:"smooth", block:"start" });
     const firstField = $("#customerName");
@@ -2739,6 +3357,13 @@ function handleKailuPopstate() {
 
   hideKailuExitConfirmation();
 
+  if (previousState.kailuUI === "order-edit") {
+    hideOrderEditModal({ fromPopstate: true });
+  }
+  if (previousState.kailuUI === "my-orders" && nextState.kailuUI !== "order-edit") {
+    hideMyOrdersModal({ fromPopstate: true });
+  }
+
   if (previousState.kailuUI === "success") {
     // Close the dialog immediately on the first system/browser Back press.
     // The completed Cart/Checkout states are then skipped to the catalog.
@@ -2785,6 +3410,17 @@ function handleKailuPopstate() {
   const nextUi = nextState.kailuUI;
   const successModal = $("#orderSuccessModal");
   const photoLightbox = $("#photoLightbox");
+
+  if (nextUi === "my-orders") {
+    showMyOrdersModal({ fromHistory: true });
+    hideOrderEditModal({ fromPopstate: true });
+    return;
+  }
+  if (nextUi === "order-edit") {
+    showMyOrdersModal({ fromHistory: true });
+    showOrderEditModal({ fromHistory: true, orderId: nextState.kailuOrderId });
+    return;
+  }
 
   if (nextUi !== "photo" && photoLightbox && !photoLightbox.hidden) {
     closePhotoLightbox({ fromPopstate: true });
@@ -2907,4 +3543,891 @@ if (requestedCatalogId) {
   } else {
     showToast("This catalog link is no longer available.");
   }
+}
+
+
+/* ============================================================================
+   KAILU CREATION — My Orders / Customer Tracking
+   Cross-origin-safe transport: an ordinary POST form targets a hidden iframe.
+   PII is sent in the POST body, never in URL query parameters. Google Apps
+   Script returns a small HtmlService page that posts only this request's
+   verified response back to the same parent window.
+   ============================================================================ */
+const myOrdersShortcut = $("#myOrdersShortcut");
+const myOrdersModal = $("#myOrdersModal");
+const closeMyOrdersButton = $("#closeMyOrders");
+const trackingVerifyForm = $("#trackingVerifyForm");
+const trackingVerifySection = $("#trackingVerifySection");
+const trackingOrdersSection = $("#trackingOrdersSection");
+const trackingVerifyMessage = $("#trackingVerifyMessage");
+const trackingOrdersMessage = $("#trackingOrdersMessage");
+const trackingOrdersList = $("#trackingOrdersList");
+const trackingVerifyButton = $("#trackingVerifyButton");
+const trackingChangeCustomer = $("#trackingChangeCustomer");
+const orderEditModal = $("#orderEditModal");
+const orderEditContent = $("#orderEditContent");
+const closeOrderEditButton = $("#closeOrderEdit");
+const orderCancelConfirm = $("#orderCancelConfirm");
+const confirmCancelOrderButton = $("#confirmCancelOrder");
+const keepOrderButton = $("#keepOrderButton");
+const cancelOrderReason = $("#cancelOrderReason");
+const cancelOrderMessage = $("#cancelOrderMessage");
+let trackingIdentity = null;
+let trackingOrders = [];
+let trackingCancelOrderId = "";
+let trackingActiveEditOrderId = "";
+let trackingRequestSequence = 0;
+
+function trackingRequestId() {
+  // Use a high-entropy opaque ID. Customer name/mobile never appear in the URL.
+  const bytes = new Uint8Array(16);
+  if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+  }
+  const token = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `kc-track-${token}`;
+}
+
+function trackingApiRequest(action, values = {}) {
+  return new Promise(resolve => {
+    const requestId = trackingRequestId();
+    const frame = document.createElement("iframe");
+    frame.name = `kailu-tracking-${requestId}`;
+    frame.title = "Secure order tracking request";
+    frame.setAttribute("aria-hidden", "true");
+    frame.tabIndex = -1;
+    frame.style.cssText = "position:absolute;width:1px;height:1px;left:-10000px;top:-10000px;border:0;opacity:0;pointer-events:none";
+
+    let finished = false;
+    let pollTimer = 0;
+    let timeoutId = 0;
+    const activeScripts = new Set();
+    const cleanupScript = (script, callbackName, callbackTimeout) => {
+      window.clearTimeout(callbackTimeout);
+      activeScripts.delete(script);
+      try { script.remove(); } catch (_) {}
+      try { delete window[callbackName]; } catch (_) { window[callbackName] = undefined; }
+    };
+    const finish = payload => {
+      if (finished) return;
+      finished = true;
+      window.clearTimeout(timeoutId);
+      window.clearTimeout(pollTimer);
+      activeScripts.forEach(script => { try { script.remove(); } catch (_) {} });
+      activeScripts.clear();
+      try { frame.remove(); } catch (_) {}
+      try { form.remove(); } catch (_) {}
+      resolve(payload || { ok: false, message: "Order tracking is temporarily unavailable. Please try again." });
+    };
+
+    // Read the POST result through JSONP polling. Apps Script redirects POST
+    // responses to googleusercontent.com; polling avoids relying on iframe
+    // postMessage behavior across that redirect on mobile/in-app browsers.
+    let attempts = 0;
+    const pollTrackingResult = () => {
+      if (finished) return;
+      attempts += 1;
+      const callbackName = `kailuTrackingResult_${Date.now()}_${attempts}_${Math.random().toString(36).slice(2, 8)}`;
+      const resultScript = document.createElement("script");
+      let callbackHandled = false;
+      let callbackTimeout = 0;
+      const retry = () => {
+        if (callbackHandled || finished) return;
+        callbackHandled = true;
+        cleanupScript(resultScript, callbackName, callbackTimeout);
+        pollTimer = window.setTimeout(pollTrackingResult, 900);
+      };
+      window[callbackName] = payload => {
+        if (callbackHandled || finished) return;
+        callbackHandled = true;
+        cleanupScript(resultScript, callbackName, callbackTimeout);
+        if (payload && payload.pending === true) {
+          pollTimer = window.setTimeout(pollTrackingResult, 850);
+        } else {
+          finish(payload);
+        }
+      };
+      resultScript.onerror = retry;
+      resultScript.onload = () => {
+        // If an older deployment returns the generic endpoint text instead of
+        // the JSONP callback, retry and eventually show a deployment-specific error.
+        window.setTimeout(() => {
+          if (!callbackHandled && !finished) retry();
+        }, 250);
+      };
+      callbackTimeout = window.setTimeout(retry, 5500);
+      activeScripts.add(resultScript);
+      const query = new URLSearchParams({
+        action: "trackingResult",
+        requestId,
+        callback: callbackName,
+        _: String(Date.now())
+      });
+      resultScript.src = `${GOOGLE_SCRIPT_URL}?${query.toString()}`;
+      document.head.appendChild(resultScript);
+    };
+
+    timeoutId = window.setTimeout(() => finish({
+      ok: false,
+      message: "No tracking response was received from Google Apps Script. Save Code.gs, deploy a new Web App version, and make sure GOOGLE_SCRIPT_URL matches the deployed Web App URL."
+    }), 30000);
+
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = GOOGLE_SCRIPT_URL;
+    form.target = frame.name;
+    form.acceptCharset = "UTF-8";
+    form.style.display = "none";
+    const fields = { ...values, action, requestId };
+    Object.entries(fields).forEach(([name, value]) => {
+      if (value === undefined || value === null) return;
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = typeof value === "string" ? value : String(value);
+      form.appendChild(input);
+    });
+    document.body.appendChild(frame);
+    document.body.appendChild(form);
+    try {
+      form.submit();
+      pollTimer = window.setTimeout(pollTrackingResult, 900);
+    } catch (error) {
+      finish({ ok: false, message: "The tracking request could not be sent. Please check your internet connection." });
+    }
+    window.setTimeout(() => { try { form.remove(); } catch (_) {} }, 1000);
+  });
+}
+
+function showMyOrdersModal(options = {}) {
+  if (!myOrdersModal) return;
+  myOrdersModal.hidden = false;
+  document.body.classList.add("tracking-modal-open");
+  if (options.fromHistory !== true && trackingVerifySection && !trackingVerifySection.hidden) {
+    window.setTimeout(() => $("#trackingCustomerName")?.focus({ preventScroll: true }), 30);
+  }
+}
+
+function hideMyOrdersModal(options = {}) {
+  if (!myOrdersModal || myOrdersModal.hidden) return;
+  myOrdersModal.hidden = true;
+  document.body.classList.remove("tracking-modal-open");
+  if (options.fromPopstate !== true && orderEditModal && !orderEditModal.hidden) {
+    hideOrderEditModal({ skipHistory: true });
+  }
+}
+
+function openMyOrders() {
+  if (!myOrdersModal) return;
+  if (myOrdersModal.hidden) {
+    pushKailuUiHistory("my-orders");
+    showMyOrdersModal();
+  }
+}
+
+function closeMyOrders() {
+  if (!myOrdersModal || myOrdersModal.hidden) return;
+  const state = getKailuHistoryState();
+  if (state.kailuUI === "order-edit") {
+    history.go(-2);
+  } else if (state.kailuUI === "my-orders") {
+    history.back();
+  } else {
+    hideMyOrdersModal();
+  }
+}
+
+function showTrackingMessage(target, message, isError = true) {
+  if (!target) return;
+  target.textContent = message || "";
+  target.dataset.status = isError ? "error" : "success";
+  target.style.color = isError ? "#a33c36" : "#246344";
+}
+
+function normalizeTrackingName(value) {
+  return String(value || "").trim().replace(/\s+/g, " ");
+}
+
+function submitTrackingVerification(event) {
+  event.preventDefault();
+  const nameField = $("#trackingCustomerName");
+  const mobileField = $("#trackingMobileNumber");
+  const customerName = normalizeTrackingName(nameField?.value);
+  const mobileNumber = String(mobileField?.value || "").trim();
+  if (!customerName) {
+    showTrackingMessage(trackingVerifyMessage, "Please enter your full name.");
+    nameField?.focus();
+    return;
+  }
+  if (!/^[6-9]\d{9}$/.test(mobileNumber)) {
+    showTrackingMessage(trackingVerifyMessage, "Please enter a valid 10-digit mobile number starting with 6, 7, 8, or 9.");
+    mobileField?.focus();
+    return;
+  }
+
+  trackingVerifyButton.disabled = true;
+  trackingVerifyButton.textContent = "Searching for orders...";
+  showTrackingMessage(trackingVerifyMessage, "Verifying your details...", false);
+  trackingApiRequest("trackVerify", { customerName, mobileNumber }).then(result => {
+    if (!result || result.ok !== true || !Array.isArray(result.orders)) {
+      const message = result?.message || "Your details do not match. Please check your name and mobile number and try again.";
+      const displayMessage = /details do not match|match/i.test(message)
+        ? "Your details do not match. Please check your name and mobile number and try again."
+        : message;
+      showTrackingMessage(trackingVerifyMessage, displayMessage);
+      return;
+    }
+    trackingIdentity = { customerName, mobileNumber };
+    trackingOrders = result.orders;
+    showTrackingOrders();
+  }).finally(() => {
+    trackingVerifyButton.disabled = false;
+    trackingVerifyButton.innerHTML = 'View My Orders <span>→</span>';
+  });
+}
+
+function showTrackingOrders() {
+  if (trackingVerifySection) trackingVerifySection.hidden = true;
+  if (trackingOrdersSection) trackingOrdersSection.hidden = false;
+  showTrackingMessage(trackingOrdersMessage, `${trackingOrders.length} orders found.`, false);
+  renderTrackingOrders();
+}
+
+function trackingProductForSku(sku) {
+  const value = String(sku || "").trim();
+  const base = value.replace(/_(XS|S|M|L|XL|XXL|2XL|3XL|4XL|5XL)$/i, "");
+  return products.find(product => String(product.baseSku || "").toLowerCase() === base.toLowerCase())
+    || products.find(product => (product.variants || []).some(variant => String(variant.sku || "").toLowerCase() === value.toLowerCase()))
+    || null;
+}
+
+function trackingItemImages(sku) {
+  const product = trackingProductForSku(sku);
+  if (!product) return [PHOTO_FALLBACK];
+  const images = [product.image, ...(Array.isArray(product.gallery) ? product.gallery : [])]
+    .filter(value => typeof value === "string" && value.trim());
+  return images.length ? [...new Set(images)] : [PHOTO_FALLBACK];
+}
+
+// Customer-facing order tracking uses four simple milestone stages. Older
+// internal statuses are grouped into the closest customer-visible milestone.
+const trackingProgressStages = ["New", "Order Confirmed", "Shipped", "Delivered"];
+
+function trackingCustomerStatus(status) {
+  const normalized = String(status || "").trim().toLowerCase();
+  if (normalized === "cancelled") return "Cancelled";
+  if (normalized === "new") return "New";
+  if (["order received", "order confirmed", "processing", "packed", "shipping"].includes(normalized)) return "Order Confirmed";
+  if (["shipped", "out for delivery"].includes(normalized)) return "Shipped";
+  if (normalized === "delivered") return "Delivered";
+  return "";
+}
+
+function trackingDisplayCancelReason(reason) {
+  const raw = String(reason || "").trim();
+  if (!raw) return "";
+  const translations = {
+    "\u0a9c\u0ab0\u0ac2\u0ab0 \u0aa8\u0aa5\u0ac0 / \u0ab5\u0abf\u0a9a\u0abe\u0ab0 \u0aac\u0aa6\u0ab2\u0abe\u0aaf\u0acb": "No longer needed / Changed my mind",
+    "\u0a96\u0acb\u0a9f\u0ac0 \u0ab8\u0abe\u0a87\u0a9d \u0aaa\u0ab8\u0a82\u0aa6 \u0aa5\u0a88": "Incorrect size selected",
+    "\u0a96\u0acb\u0a9f\u0acb \u0aaa\u0acd\u0ab0\u0acb\u0aa1\u0a95\u0acd\u0a9f \u0aaa\u0ab8\u0a82\u0aa6 \u0aa5\u0aaf\u0acb": "Incorrect product selected",
+    "\u0ab8\u0ab0\u0aa8\u0abe\u0aae\u0ac1\u0a82 \u0a85\u0aa5\u0ab5\u0abe \u0aae\u0acb\u0aac\u0abe\u0a87\u0ab2 \u0aa8\u0a82\u0aac\u0ab0 \u0a96\u0acb\u0a9f\u0acb \u0a9b\u0ac7": "Incorrect address or mobile number",
+    "\u0aa1\u0abf\u0ab2\u0abf\u0ab5\u0ab0\u0ac0\u0aae\u0abe\u0a82 \u0ab5\u0aa7\u0ac1 \u0ab8\u0aae\u0aaf \u0ab2\u0abe\u0a97\u0ac7 \u0a9b\u0ac7": "Delivery is taking too long",
+    "\u0aac\u0ac0\u0a9c\u0abe \u0ab8\u0acd\u0a9f\u0acb\u0ab0 \u0aaa\u0ab0\u0aa5\u0ac0 \u0a96\u0ab0\u0ac0\u0aa6\u0ac0 \u0a95\u0ab0\u0ac0": "Purchased from another store",
+    "\u0aac\u0ac0\u0a9c\u0ac1\u0a82 \u0a95\u0abe\u0ab0\u0aa3": "Other"
+  };
+  const separator = " — ";
+  const splitAt = raw.indexOf(separator);
+  const base = splitAt >= 0 ? raw.slice(0, splitAt) : raw;
+  const details = splitAt >= 0 ? raw.slice(splitAt + separator.length) : "";
+  return (translations[base] || base) + (details ? separator + details : "");
+}
+
+function trackingStatusClass(status) {
+  const normalized = String(status || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  if (!normalized) return "status-unavailable";
+  return `status-${normalized}`;
+}
+
+function renderTrackingProgress(status) {
+  const customerStatus = trackingCustomerStatus(status);
+  if (customerStatus === "Cancelled") {
+    return '<div class="tracking-no-status">This order has been cancelled.</div>';
+  }
+  if (!customerStatus) {
+    return '<div class="tracking-no-status">No status update is available.</div>';
+  }
+  const currentIndex = trackingProgressStages.indexOf(customerStatus);
+  return `<div class="tracking-progress-wrap"><div class="tracking-progress" aria-label="Order progress">${trackingProgressStages.map((stage, index) => {
+    const className = index < currentIndex ? "is-complete" : index === currentIndex ? "is-current" : "";
+    return `<div class="tracking-progress-step ${className}"><span class="tracking-progress-dot" aria-hidden="true"></span><span>${escapeHtml(stage)}</span></div>`;
+  }).join("")}</div></div>`;
+}
+
+function trackingOrderAddress(order) {
+  return [order.houseBuilding, order.landmark, order.roadArea, order.pincode, order.city, order.state]
+    .map(value => String(value || "").trim()).filter(Boolean).join(", ") || "Address not available";
+}
+
+function trackingMoney(value) {
+  const number = Number(value);
+  return new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(Number.isFinite(number) ? number : 0);
+}
+
+function renderTrackingOrders() {
+  if (!trackingOrdersList) return;
+  trackingOrdersList.innerHTML = trackingOrders.map(order => {
+    const status = String(order.status || "").trim();
+    const statusLower = status.toLowerCase();
+    const isDelivered = statusLower === "delivered";
+    const customerStatus = trackingCustomerStatus(status);
+    const statusText = customerStatus || status || "Status update not available";
+    const statusClass = statusText === "Status update not available" ? "status-unavailable" : trackingStatusClass(statusText);
+    const awbId = String(order.awbId || "").trim();
+    const editable = ["new", "order received", "order confirmed", "processing", "packed"].includes(statusLower) && !awbId;
+    const items = Array.isArray(order.items) ? order.items : [];
+    const itemMarkup = items.map(item => {
+      const images = trackingItemImages(item.sku);
+      const priceText = Number(item.unitPrice) > 0 ? `${trackingMoney(item.unitPrice)} × ${Number(item.quantity) || 1} = ${trackingMoney(item.lineTotal || (item.unitPrice * item.quantity))}` : `${Number(item.quantity) || 1} items`;
+      return `<article class="tracking-item">
+        <img class="tracking-item-photo" src="${escapeHtml(images[0])}" data-images="${escapeHtml(JSON.stringify(images))}" data-image-index="0" alt="${escapeHtml(item.productName || "KAILU CREATION product")}" loading="lazy">
+        <div class="tracking-item-details"><h4 class="tracking-item-name">${escapeHtml(item.productName || "Product")}</h4>
+          <div class="tracking-item-meta"><span>SKU: ${escapeHtml(item.sku || "—")}</span><span>Color: ${escapeHtml(item.color || "—")}</span><span>Size: ${escapeHtml(item.size || "—")}</span><span>Qty: ${Number(item.quantity) || 1}</span></div>
+          <div class="tracking-item-price">${escapeHtml(priceText)}</div></div>
+      </article>`;
+    }).join("") || '<p class="tracking-no-status">No item details are available for this order.</p>';
+
+    const reviewMarkup = isDelivered
+      ? (Number(order.rating) >= 1 && Number(order.rating) <= 5
+        ? `<section class="tracking-review-saved"><div class="tracking-review-saved-head"><strong>Your Rating</strong><span class="tracking-review-stars" aria-label="${Number(order.rating)} out of 5 stars">${"★".repeat(Number(order.rating))}${"☆".repeat(5 - Number(order.rating))}</span></div><p>${order.feedback ? escapeHtml(order.feedback) : "No feedback provided."}</p><small>${escapeHtml(order.feedbackDate || "")}</small></section>`
+        : `<section class="tracking-review-panel"><h4>Share Your Experience</h4><p>Have you received your order? Rate your experience from 1 to 5 stars.</p><form class="tracking-review-form" data-review-order="${escapeHtml(order.orderId)}">
+          <fieldset class="tracking-rating-field"><legend>Select a Rating</legend><div class="tracking-rating-options">
+            ${[1,2,3,4,5].map(value => `<label><input type="radio" name="rating" value="${value}" required><span aria-hidden="true">★</span><em>${value}</em></label>`).join("")}
+          </div></fieldset>
+          <label class="tracking-review-label">Feedback (Optional)<textarea name="feedback" rows="3" maxlength="1000" placeholder="Write your feedback here..."></textarea></label>
+          <button class="tracking-primary-button tracking-review-submit" type="submit">Submit Rating & Feedback</button>
+          <p class="tracking-review-message" role="status" aria-live="polite"></p>
+        </form></section>`)
+      : "";
+
+    // Keep customer actions beside the payment information, aligned to the right.
+    const orderActionsMarkup = statusLower === "cancelled"
+      ? `<div class="tracking-order-actions tracking-order-actions-side tracking-cancelled-actions"><button class="tracking-reorder-button" type="button" data-reorder-order="${escapeHtml(order.orderId)}">↻ Re Order</button></div>`
+      : editable
+        ? `<div class="tracking-order-actions tracking-order-actions-side"><button class="tracking-edit-button" type="button" data-edit-order="${escapeHtml(order.orderId)}">Edit Order</button><button class="tracking-cancel-button" type="button" data-cancel-order="${escapeHtml(order.orderId)}">Cancel Order</button></div>`
+        : "";
+    const orderDisabledMarkup = statusLower !== "cancelled" && !editable
+      ? `<div class="tracking-disabled-note">${isDelivered ? "This order has been delivered. Edit and Cancel are unavailable." : (awbId || ["shipping", "shipped", "out for delivery"].includes(statusLower)) ? "Shipping has started. Edit and Cancel are unavailable." : "Order changes are unavailable."}</div>`
+      : "";
+    const cancellationReasonMarkup = statusLower === "cancelled" && order.cancelReason
+      ? `<div class="tracking-cancel-reason"><strong>Cancellation Reason:</strong><span>${escapeHtml(trackingDisplayCancelReason(order.cancelReason))}</span></div>`
+      : "";
+
+    return `<article class="tracking-order-card" data-order-id="${escapeHtml(order.orderId)}">
+      <div class="tracking-order-top"><div><div class="tracking-order-id">${escapeHtml(order.orderId)}</div><div class="tracking-order-date">${escapeHtml(order.orderDate || "Date not available")}</div></div><span class="tracking-status-badge ${statusClass}">${escapeHtml(statusText)}</span></div>
+      ${renderTrackingProgress(status)}
+      <div class="tracking-order-content">
+        <div class="tracking-order-items">${itemMarkup}</div>
+        <aside class="tracking-order-side-panel" aria-label="Order details">
+          <div class="tracking-order-info">
+            <div class="tracking-info-block"><strong>Payment Method</strong><span>${escapeHtml(order.paymentMethod || "—")}</span></div>
+            ${awbId ? `<div class="tracking-info-block tracking-awb-block"><strong>AWB ID</strong><div class="tracking-awb-row"><span class="tracking-awb-value">${escapeHtml(awbId)}</span><button class="tracking-awb-copy" type="button" data-copy-awb="${escapeHtml(awbId)}" aria-label="Copy AWB ID" title="Copy AWB ID"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="8" y="8" width="11" height="13" rx="2"></rect><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h3"></path></svg></button></div><a class="tracking-shadowfax-link" href="https://www.shadowfax.in/track" target="_blank" rel="noopener noreferrer">Track on Shadowfax ↗</a></div>` : ""}
+          </div>
+          ${cancellationReasonMarkup}
+          ${reviewMarkup}
+          ${orderActionsMarkup}
+        </aside>
+      </div>
+      <div class="tracking-order-total"><span>Order Total</span><strong>${trackingMoney(order.total)}</strong></div>
+      ${orderDisabledMarkup}
+    </article>`;
+  }).join("");
+}
+
+function reorderCancelledOrder(orderId) {
+  const order = trackingOrders.find(item => String(item.orderId) === String(orderId));
+  if (!order || String(order.status || "").trim().toLowerCase() !== "cancelled") {
+    showToast("This order is not available for re-order.");
+    return;
+  }
+
+  const items = Array.isArray(order.items) ? order.items : [];
+  if (!items.length) {
+    showToast("This order does not contain product details to re-order.");
+    return;
+  }
+
+  // Resolve and validate every item before changing the cart. A re-order must
+  // never partially add products when one of the original variants is missing.
+  const requestedItems = [];
+  const requestedByVariant = new Map();
+  for (const item of items) {
+    const product = trackingProductForSku(item.sku);
+    if (!product) {
+      showToast(`${item.productName || item.sku || "A product"} is no longer available in the catalog.`);
+      return;
+    }
+
+    const requestedSize = String(item.size || "").trim();
+    let variant = (product.variants || []).find(candidate =>
+      String(candidate.size || "").trim().toLowerCase() === requestedSize.toLowerCase()
+    );
+    if (!variant && item.sku) {
+      variant = (product.variants || []).find(candidate =>
+        String(candidate.sku || "").trim().toLowerCase() === String(item.sku).trim().toLowerCase()
+      );
+    }
+    if (!variant || !String(variant.size || "").trim()) {
+      showToast(`${product.name}: the original size is no longer available. Please select a size from the catalog.`);
+      return;
+    }
+
+    const size = String(variant.size).trim();
+    const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1));
+    const key = `${product.id}::${size.toLowerCase()}`;
+    const previous = requestedByVariant.get(key);
+    if (previous) previous.quantity += quantity;
+    else requestedByVariant.set(key, { product, size, quantity });
+    requestedItems.push({ product, size, quantity });
+  }
+
+  // Include units already in the customer's cart when checking live stock.
+  for (const entry of requestedByVariant.values()) {
+    const available = getVariantInventory(entry.product, entry.size);
+    const alreadyInCart = getCartVariantCount(entry.product.id, entry.size);
+    if (available <= 0 || alreadyInCart + entry.quantity > available) {
+      const remaining = Math.max(0, available - alreadyInCart);
+      showToast(available <= 0
+        ? `${entry.product.name} / ${entry.size}: Out of Stock.`
+        : `Only ${remaining} more unit(s) of ${entry.product.name} in size ${entry.size} are available.`);
+      return;
+    }
+  }
+
+  const nextCart = { ...cart };
+  const nextSizes = {};
+  Object.entries(cartUnitSizes).forEach(([id, sizes]) => {
+    nextSizes[id] = Array.isArray(sizes) ? sizes.slice() : [];
+  });
+  requestedItems.forEach(({ product, size, quantity }) => {
+    const id = String(product.id);
+    nextCart[id] = Number(nextCart[id] || 0) + quantity;
+    if (!Array.isArray(nextSizes[id])) nextSizes[id] = [];
+    for (let unit = 0; unit < quantity; unit += 1) nextSizes[id].push(size);
+  });
+
+  cart = nextCart;
+  Object.keys(cartUnitSizes).forEach(id => delete cartUnitSizes[id]);
+  Object.entries(nextSizes).forEach(([id, sizes]) => { cartUnitSizes[id] = sizes; });
+  renderCart();
+
+  // Replace My Orders with Cart in the UI history so browser Back returns to
+  // the storefront rather than reopening the cancelled order list.
+  const nextHistoryState = {
+    ...getKailuHistoryState(),
+    kailuApp: true,
+    kailuUI: "cart",
+    kailuBase: false,
+    kailuExitGuard: false
+  };
+  delete nextHistoryState.kailuOrderId;
+  setKailuHistoryState(nextHistoryState);
+  hideMyOrdersModal({ fromPopstate: true });
+  openCart({ fromHistory: true });
+  showToast("Cancelled order items added to your cart. Please review your order and delivery details.");
+}
+
+function showOrderEditModal(options = {}) {
+  if (!orderEditModal) return;
+  if (options.orderId) trackingActiveEditOrderId = String(options.orderId);
+  orderEditModal.hidden = false;
+  document.body.classList.add("tracking-edit-open");
+  if (options.fromHistory !== true) window.setTimeout(() => $("#editCustomerName")?.focus({ preventScroll: true }), 30);
+}
+
+function hideOrderEditModal(options = {}) {
+  if (!orderEditModal || orderEditModal.hidden) return;
+  orderEditModal.hidden = true;
+  document.body.classList.remove("tracking-edit-open");
+  if (options.fromPopstate !== true && options.skipHistory !== true && getKailuHistoryState().kailuUI === "order-edit") history.back();
+}
+
+function openOrderEdit(orderId) {
+  const order = trackingOrders.find(item => item.orderId === orderId);
+  if (!order) return;
+  trackingActiveEditOrderId = orderId;
+  const isEditable = ["new", "order received", "order confirmed", "processing", "packed"].includes(String(order.status || "").toLowerCase()) && !String(order.awbId || "").trim();
+  if (!isEditable) {
+    showToast("This order can no longer be edited.");
+    return;
+  }
+  const itemRows = (order.items || []).map((item, index) => {
+    const product = trackingProductForSku(item.sku);
+    const variants = Array.isArray(product?.variants) ? product.variants : [];
+    const sizes = variants.map(variant => String(variant.size || "").trim()).filter(Boolean);
+    if (item.size && !sizes.some(size => size.toUpperCase() === String(item.size).toUpperCase())) sizes.unshift(item.size);
+    const options = [...new Set(sizes)].map(size => `<option value="${escapeHtml(size)}" ${String(size).toUpperCase() === String(item.size).toUpperCase() ? "selected" : ""}>${escapeHtml(size)}</option>`).join("");
+    return `<div class="tracking-edit-item" data-edit-item="${index}" data-sku="${escapeHtml(item.sku || "")}">
+      <div class="tracking-edit-product-name">${escapeHtml(item.productName || item.sku || "Product")}</div>
+      <div class="edit-field edit-size-field"><label for="editSize${index}">Size</label><select id="editSize${index}" name="size">${options || `<option value="${escapeHtml(item.size || "")}" selected>${escapeHtml(item.size || "—")}</option>`}</select></div>
+      <div class="edit-field edit-qty-field"><label for="editQty${index}">Qty</label><input id="editQty${index}" name="quantity" type="number" min="1" max="20" step="1" value="${Number(item.quantity) || 1}" required></div>
+    </div>`;
+  }).join("");
+
+  orderEditContent.innerHTML = `<p class="tracking-edit-help">Changing the name or mobile number will update the customer details across all their orders. Prices and pincode will be revalidated on the server.</p>
+    <form id="trackingOrderEditForm" class="tracking-edit-form" novalidate>
+      <div class="edit-field"><label for="editCustomerName">Customer Name</label><input id="editCustomerName" name="customerName" type="text" maxlength="100" value="${escapeHtml(order.customerName || "")}" required></div>
+      <div class="edit-field"><label for="editMobileNumber">Mobile Number</label><input id="editMobileNumber" name="mobileNumber" type="tel" inputmode="numeric" maxlength="10" pattern="[6-9][0-9]{9}" value="${escapeHtml(order.mobileNumber || "")}" required></div>
+      <div class="edit-field full"><label for="editHouseBuilding">House No. / Building</label><input id="editHouseBuilding" name="houseBuilding" type="text" value="${escapeHtml(order.houseBuilding || "")}" required></div>
+      <div class="edit-field full"><label for="editLandmark">Landmark</label><input id="editLandmark" name="landmark" type="text" value="${escapeHtml(order.landmark || "")}"></div>
+      <div class="edit-field full"><label for="editRoadArea">Road / Area / Colony</label><input id="editRoadArea" name="roadArea" type="text" value="${escapeHtml(order.roadArea || "")}" required></div>
+      <div class="edit-field"><label for="editPincode">Pincode</label><input id="editPincode" name="pincode" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" value="${escapeHtml(order.pincode || "")}" required></div>
+      <div class="edit-field"><label for="editCity">City</label><input id="editCity" name="city" type="text" value="${escapeHtml(order.city || "")}" readonly></div>
+      <div class="edit-field"><label for="editState">State</label><input id="editState" name="state" type="text" value="${escapeHtml(order.state || "")}" readonly></div>
+      <h3 class="tracking-edit-items-heading">Products and Sizes</h3>${itemRows}
+      <button id="saveOrderEdit" class="tracking-primary-button tracking-edit-submit" type="submit">Save Changes</button>
+      <p id="orderEditMessage" class="tracking-feedback" role="status" aria-live="polite"></p>
+    </form>`;
+  // Bind directly to the newly-created form. This avoids relying only on a
+  // delegated submit listener for dynamically inserted modal content.
+  const editForm = $("#trackingOrderEditForm");
+  const editSaveButton = $("#saveOrderEdit");
+  if (editForm) editForm.addEventListener("submit", saveOrderEdit);
+  if (editSaveButton && editForm) {
+    editSaveButton.addEventListener("click", () => {
+      window.setTimeout(() => {
+        if (editForm.dataset.kcSubmitting !== "1") {
+          showTrackingMessage($("#orderEditMessage"), "The Save button was clicked, but form submission did not start. Refresh the page and try again.");
+        }
+      }, 0);
+    });
+  }
+  pushKailuUiHistory("order-edit", { kailuOrderId: orderId });
+  showOrderEditModal({ orderId });
+}
+
+async function saveOrderEdit(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  if (!form || form.dataset.kcSubmitting === "1") return;
+  form.dataset.kcSubmitting = "1";
+
+  const messageElement = $("#orderEditMessage");
+  const saveButton = $("#saveOrderEdit");
+  const originalButtonText = "Save Changes";
+  const resetButton = () => {
+    if (saveButton && saveButton.isConnected) {
+      saveButton.disabled = false;
+      saveButton.textContent = originalButtonText;
+    }
+    if (form && form.isConnected) delete form.dataset.kcSubmitting;
+  };
+
+  try {
+    showTrackingMessage(messageElement, "Checking your details...", false);
+    const formValue = name => form.elements[name]?.value ?? "";
+    const customerName = normalizeTrackingName(formValue("customerName"));
+    const mobileNumber = String(formValue("mobileNumber")).trim();
+    const pincode = String(formValue("pincode")).trim();
+    const pin = PINCODE_DATA[pincode];
+
+    if (!customerName || !/^[6-9]\d{9}$/.test(mobileNumber)) {
+      showTrackingMessage(messageElement, "Please enter a valid name and 10-digit mobile number.");
+      return;
+    }
+    if (!pin || pin.cod !== true) {
+      showTrackingMessage(messageElement, "This pincode is invalid or Cash on Delivery is unavailable.");
+      $("#editPincode")?.focus();
+      return;
+    }
+
+    const items = [...form.querySelectorAll(".tracking-edit-item")].map(row => ({
+      sku: row.dataset.sku || "",
+      size: row.querySelector('[name="size"]')?.value || "",
+      quantity: Number(row.querySelector('[name="quantity"]')?.value)
+    }));
+    if (!items.length || items.some(item => !item.sku || !item.size || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 20)) {
+      showTrackingMessage(messageElement, "Please select a valid size and quantity for each item.");
+      return;
+    }
+
+    if (saveButton) {
+      saveButton.disabled = true;
+      saveButton.textContent = "Saving...";
+    }
+    showTrackingMessage(messageElement, "Your edit request is being sent to Google Sheets. Please wait...", false);
+
+    const result = await trackingApiRequest("editOrder", {
+      ...trackingIdentity,
+      orderId: trackingActiveEditOrderId,
+      newCustomerName: customerName,
+      newMobileNumber: mobileNumber,
+      houseBuilding: String(formValue("houseBuilding")).trim(),
+      landmark: String(formValue("landmark")).trim(),
+      roadArea: String(formValue("roadArea")).trim(),
+      pincode,
+      items: JSON.stringify(items)
+    });
+
+    if (!result?.ok) {
+      throw new Error(result?.message || "The order could not be updated. Please try again.");
+    }
+
+    // The backend has confirmed the write. Refresh the verified customer's
+    // order list; a refresh failure must not misreport the saved edit as failed.
+    trackingIdentity = { customerName, mobileNumber };
+    showTrackingMessage(messageElement, "The order was saved to Google Sheets. Refreshing your order list...", false);
+    const refreshed = await trackingApiRequest("getOrders", trackingIdentity);
+    if (refreshed?.ok && Array.isArray(refreshed.orders)) {
+      trackingOrders = refreshed.orders;
+      renderTrackingOrders();
+    }
+    hideOrderEditModal();
+    showToast(refreshed?.ok
+      ? "Order details updated successfully."
+      : "The order was saved. Reopen My Orders to view the updated details.");
+  } catch (error) {
+    console.error("KAILU edit order failed:", error);
+    const message = error && error.message ? String(error.message) : "An unexpected error occurred.";
+    showTrackingMessage(messageElement, `The order could not be saved: ${message}`);
+  } finally {
+    resetButton();
+  }
+}
+
+function openCancelConfirmation(orderId) {
+  const order = trackingOrders.find(item => item.orderId === orderId);
+  const allowed = order && ["new", "order received", "order confirmed", "processing", "packed"].includes(String(order.status || "").toLowerCase()) && !String(order.awbId || "").trim();
+  if (!allowed) {
+    showToast("Orders cannot be cancelled after shipping has started.");
+    return;
+  }
+  trackingCancelOrderId = orderId;
+  if (cancelOrderReason) cancelOrderReason.value = "";
+  showTrackingMessage(cancelOrderMessage, "", false);
+  orderCancelConfirm.hidden = false;
+  document.body.classList.add("tracking-confirm-open");
+  cancelOrderReason?.focus({ preventScroll: true });
+}
+
+function closeCancelConfirmation() {
+  if (!orderCancelConfirm) return;
+  orderCancelConfirm.hidden = true;
+  document.body.classList.remove("tracking-confirm-open");
+  trackingCancelOrderId = "";
+  if (cancelOrderReason) cancelOrderReason.value = "";
+  showTrackingMessage(cancelOrderMessage, "", false);
+}
+
+async function confirmOrderCancellation() {
+  if (!trackingIdentity || !trackingCancelOrderId) return;
+  const reason = String(cancelOrderReason?.value || "").trim();
+  if (!reason) {
+    showTrackingMessage(cancelOrderMessage, "Please enter a cancellation reason.");
+    cancelOrderReason?.focus();
+    return;
+  }
+  if (reason.length > 500) {
+    showTrackingMessage(cancelOrderMessage, "The cancellation reason must be 500 characters or fewer.");
+    cancelOrderReason?.focus();
+    return;
+  }
+
+  confirmCancelOrderButton.disabled = true;
+  confirmCancelOrderButton.textContent = "Cancelling...";
+  showTrackingMessage(cancelOrderMessage, "Your request is being saved...", false);
+  try {
+    const result = await trackingApiRequest("cancelOrder", {
+      ...trackingIdentity,
+      orderId: trackingCancelOrderId,
+      // Send the free-text reason under the current and compatibility field
+      // names. The current Apps Script reads cancelReason; the aliases make
+      // mixed/older integrations easier to diagnose during deployment.
+      cancelReason: reason,
+      cancellationReason: reason,
+      reason: reason,
+      cancelReasonDetails: reason
+    });
+    if (!result?.ok) {
+      const serverMessage = String(result?.message || "");
+      // This Gujarati message comes from the old deployed Apps Script, which
+      // still expects a dropdown option. A local website ZIP cannot update the
+      // deployed Web App, so give a precise deployment instruction instead.
+      const oldDropdownValidation = /કૃપા કરીને.*(?:ઓર્ડર|રદ|કારણ).*પસંદ|please select.*(?:cancellation|reason)/i.test(serverMessage);
+      const displayMessage = oldDropdownValidation
+        ? "Google Apps Script is still using the old dropdown validation. Update Code.gs with this ZIP and deploy a NEW Web App version (Manage deployments → Edit → New version). Then reload My Orders and try again."
+        : (serverMessage || "The order could not be cancelled.");
+      showTrackingMessage(cancelOrderMessage, displayMessage);
+      return;
+    }
+    const refreshed = await trackingApiRequest("getOrders", trackingIdentity);
+    if (refreshed?.ok && Array.isArray(refreshed.orders)) trackingOrders = refreshed.orders;
+    renderTrackingOrders();
+    closeCancelConfirmation();
+    showToast("Your order has been cancelled successfully.");
+  } catch (error) {
+    console.error("KAILU cancel order failed:", error);
+    showTrackingMessage(cancelOrderMessage, error?.message || "The order could not be cancelled. Please try again.");
+  } finally {
+    confirmCancelOrderButton.disabled = false;
+    confirmCancelOrderButton.textContent = "Yes, Cancel Order";
+  }
+}
+
+async function submitOrderFeedback(event) {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement) || !form.matches(".tracking-review-form")) return;
+  event.preventDefault();
+  if (!trackingIdentity) return;
+
+  const orderId = String(form.dataset.reviewOrder || "");
+  const rating = Number(form.querySelector('input[name="rating"]:checked')?.value || 0);
+  const feedback = String(form.querySelector('textarea[name="feedback"]')?.value || "").trim();
+  const message = form.querySelector(".tracking-review-message");
+  const button = form.querySelector('button[type="submit"]');
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    showTrackingMessage(message, "Please select a rating from 1 to 5 stars.");
+    return;
+  }
+  if (feedback.length > 1000) {
+    showTrackingMessage(message, "Feedback must be 1,000 characters or fewer.");
+    return;
+  }
+
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Submitting...";
+  }
+  showTrackingMessage(message, "Your rating is being saved...", false);
+  try {
+    const result = await trackingApiRequest("submitFeedback", {
+      ...trackingIdentity,
+      orderId,
+      rating: String(rating),
+      feedback
+    });
+    if (!result?.ok) throw new Error(result?.message || "The rating could not be saved.");
+    const refreshed = await trackingApiRequest("getOrders", trackingIdentity);
+    if (refreshed?.ok && Array.isArray(refreshed.orders)) {
+      trackingOrders = refreshed.orders;
+      renderTrackingOrders();
+    } else {
+      showTrackingMessage(message, "Your rating was saved. Reopen the order list to view the update.", false);
+    }
+    showToast("Thank you for your rating and feedback!");
+  } catch (error) {
+    console.error("KAILU order feedback failed:", error);
+    showTrackingMessage(message, error?.message || "The rating could not be saved. Please try again.");
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Submit Rating & Feedback";
+    }
+  }
+}
+
+if (myOrdersShortcut) {
+  // Mark the primary handler so the post-script compatibility bridge in
+  // index.html can avoid attaching a duplicate listener.
+  myOrdersShortcut.dataset.kailuTrackingBound = "true";
+  myOrdersShortcut.addEventListener("click", openMyOrders);
+}
+if (closeMyOrdersButton) closeMyOrdersButton.addEventListener("click", closeMyOrders);
+if (myOrdersModal) myOrdersModal.addEventListener("click", event => {
+  const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+  if (target?.closest("[data-close-my-orders]")) closeMyOrders();
+});
+if (trackingVerifyForm) trackingVerifyForm.addEventListener("submit", submitTrackingVerification);
+if (trackingChangeCustomer) trackingChangeCustomer.addEventListener("click", () => {
+  trackingOrdersSection.hidden = true;
+  trackingVerifySection.hidden = false;
+  trackingIdentity = null;
+  trackingOrders = [];
+  trackingOrdersList.innerHTML = "";
+  showTrackingMessage(trackingVerifyMessage, "");
+  $("#trackingCustomerName")?.focus({ preventScroll: true });
+});
+async function copyTrackingAwb(button) {
+  const awbId = String(button?.dataset.copyAwb || "").trim();
+  if (!awbId) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(awbId);
+    } else {
+      const field = document.createElement("textarea");
+      field.value = awbId;
+      field.setAttribute("readonly", "");
+      field.style.position = "fixed";
+      field.style.opacity = "0";
+      document.body.appendChild(field);
+      field.select();
+      const copied = document.execCommand("copy");
+      field.remove();
+      if (!copied) throw new Error("Clipboard copy failed");
+    }
+    showToast("AWB ID copied successfully.");
+  } catch (error) {
+    window.prompt("Copy this AWB ID:", awbId);
+  }
+}
+
+if (trackingOrdersList) {
+  trackingOrdersList.addEventListener("submit", submitOrderFeedback);
+  trackingOrdersList.addEventListener("click", event => {
+    const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+    const editButton = target?.closest("[data-edit-order]");
+    const cancelButton = target?.closest("[data-cancel-order]");
+    const reorderButton = target?.closest("[data-reorder-order]");
+    const copyAwbButton = target?.closest("[data-copy-awb]");
+    if (editButton) openOrderEdit(editButton.dataset.editOrder);
+    if (cancelButton) openCancelConfirmation(cancelButton.dataset.cancelOrder);
+    if (reorderButton) reorderCancelledOrder(reorderButton.dataset.reorderOrder);
+    if (copyAwbButton) copyTrackingAwb(copyAwbButton);
+  });
+  trackingOrdersList.addEventListener("error", event => {
+    const image = event.target;
+    if (!(image instanceof HTMLImageElement) || !image.classList.contains("tracking-item-photo")) return;
+    let images = [];
+    try { images = JSON.parse(image.dataset.images || "[]"); } catch (_) {}
+    const nextIndex = Number(image.dataset.imageIndex || 0) + 1;
+    if (nextIndex < images.length) {
+      image.dataset.imageIndex = String(nextIndex);
+      image.src = images[nextIndex];
+    } else if (image.src !== PHOTO_FALLBACK) {
+      image.dataset.imageIndex = String(images.length);
+      image.src = PHOTO_FALLBACK;
+    }
+  }, true);
+}
+if (closeOrderEditButton) closeOrderEditButton.addEventListener("click", () => hideOrderEditModal());
+if (orderEditModal) orderEditModal.addEventListener("click", event => {
+  const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+  if (target?.closest("[data-close-order-edit]")) hideOrderEditModal();
+});
+if (orderEditContent) {
+  orderEditContent.addEventListener("input", event => {
+    if (event.target?.id === "editPincode") {
+      event.target.value = event.target.value.replace(/\D/g, "").slice(0, 6);
+      const pin = PINCODE_DATA[event.target.value];
+      $("#editCity").value = pin?.district || "";
+      $("#editState").value = pin?.state || "";
+    }
+  });
+}
+if (cancelOrderReason) cancelOrderReason.addEventListener("input", () => {
+  showTrackingMessage(cancelOrderMessage, "", false);
+});
+if (confirmCancelOrderButton) confirmCancelOrderButton.addEventListener("click", confirmOrderCancellation);
+if (keepOrderButton) keepOrderButton.addEventListener("click", closeCancelConfirmation);
+if (orderCancelConfirm) orderCancelConfirm.addEventListener("click", event => {
+  if (event.target === orderCancelConfirm) closeCancelConfirmation();
+});
+if (closeMyOrdersButton && trackingVerifyMessage) {
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      if (orderCancelConfirm && !orderCancelConfirm.hidden) closeCancelConfirmation();
+      else if (orderEditModal && !orderEditModal.hidden) hideOrderEditModal();
+      else if (myOrdersModal && !myOrdersModal.hidden) closeMyOrders();
+    }
+  });
 }
